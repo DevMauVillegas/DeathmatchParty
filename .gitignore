@@ -94,3 +94,8 @@ Saved/
 # Build artifacts
 *.VC.db
 *.suo
+
+# Local development docs and agent configuration
+.agents/
+.opencode/
+Development DOCS/

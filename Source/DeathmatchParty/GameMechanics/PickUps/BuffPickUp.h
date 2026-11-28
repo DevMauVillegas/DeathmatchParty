@@ -38,5 +38,7 @@ public:
 
 	virtual void Destroyed() override;
 
+protected:
+	
 	virtual void OnSphereOverlap(UPrimitiveComponent* OverlapComponent, AActor* OtherActor, UPrimitiveComponent* OtherComponent, int32 OtherBodyIndex, bool bFromSweep, const FHitResult& SweepResult) override;
 };
