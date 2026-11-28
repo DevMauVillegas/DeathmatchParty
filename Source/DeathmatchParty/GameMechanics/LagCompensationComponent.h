@@ -79,15 +79,7 @@ protected:
 		const FFramePackage& YoungerFrame,
 		float HitTime);
 	
-	void CacheBoxPositions(
-		const APartyCharacter* HitCharacter,
-		FFramePackage& OutFramePackage);
-	
 	void MoveBoxes(
-		const APartyCharacter* HitCharacter,
-		const FFramePackage& Package);
-	
-	void ResetBoxes(
 		const APartyCharacter* HitCharacter,
 		const FFramePackage& Package);
 	

@@ -4,8 +4,128 @@
 #include "DeathmatchParty.h"
 #include "Characters/PartyCharacter.h"
 #include "Components/BoxComponent.h"
+#include "Components/SkeletalMeshComponent.h"
 #include "Kismet/GameplayStatics.h"
 #include "Weapons/Weapon.h"
+
+namespace
+{
+	/**
+	 * Scoped RAII restore guard (Slice 1, section 9). Caches each character's
+	 * hitbox transforms, hitbox collision state, and mesh collision state on
+	 * construction, and restores them on scope exit — including failed traces
+	 * and early returns — so rewind boxes can never be left active.
+	 */
+	struct FScopedRewindRestore
+	{
+		struct FBoxState
+		{
+			FVector Location = FVector::ZeroVector;
+			FRotator Rotation = FRotator::ZeroRotator;
+			FVector Extent = FVector::ZeroVector;
+			ECollisionEnabled::Type CollisionEnabled = ECollisionEnabled::NoCollision;
+			ECollisionResponse HitBoxResponse = ECR_Ignore;
+		};
+
+		struct FCharacterState
+		{
+			TWeakObjectPtr<APartyCharacter> Character;
+			bool bHasMesh = false;
+			ECollisionEnabled::Type MeshCollisionEnabled = ECollisionEnabled::NoCollision;
+			TMap<FName, FBoxState> Boxes;
+		};
+
+		TArray<FCharacterState> Cached;
+
+		// Non-copyable: a copy would restore the same state twice on scope exit.
+		FScopedRewindRestore(const FScopedRewindRestore&) = delete;
+		FScopedRewindRestore& operator=(const FScopedRewindRestore&) = delete;
+
+		explicit FScopedRewindRestore(APartyCharacter* Character)
+		{
+			CacheCharacter(Character);
+		}
+
+		explicit FScopedRewindRestore(const TArray<APartyCharacter*>& Characters)
+		{
+			for (APartyCharacter* Character : Characters)
+			{
+				CacheCharacter(Character);
+			}
+		}
+
+		~FScopedRewindRestore()
+		{
+			for (FCharacterState& State : Cached)
+			{
+				APartyCharacter* Character = State.Character.Get();
+				if (Character == nullptr)
+				{
+					continue;
+				}
+
+				for (auto& BoxPair : Character->HitCollisionBoxes)
+				{
+					UBoxComponent* Box = BoxPair.Value;
+					const FBoxState* Saved = State.Boxes.Find(BoxPair.Key);
+					if (Box == nullptr || Saved == nullptr)
+					{
+						continue;
+					}
+					Box->SetWorldLocation(Saved->Location);
+					Box->SetWorldRotation(Saved->Rotation);
+					Box->SetBoxExtent(Saved->Extent);
+					Box->SetCollisionEnabled(Saved->CollisionEnabled);
+					Box->SetCollisionResponseToChannel(ECC_HitBox, Saved->HitBoxResponse);
+				}
+
+				if (State.bHasMesh)
+				{
+					if (USkeletalMeshComponent* Mesh = Character->GetMesh())
+					{
+						Mesh->SetCollisionEnabled(State.MeshCollisionEnabled);
+					}
+				}
+			}
+		}
+
+	private:
+		void CacheCharacter(APartyCharacter* Character)
+		{
+			if (Character == nullptr)
+			{
+				return;
+			}
+
+			FCharacterState State;
+			State.Character = Character;
+			if (USkeletalMeshComponent* Mesh = Character->GetMesh())
+			{
+				State.bHasMesh = true;
+				State.MeshCollisionEnabled = Mesh->GetCollisionEnabled();
+			}
+
+			for (auto& BoxPair : Character->HitCollisionBoxes)
+			{
+				UBoxComponent* Box = BoxPair.Value;
+				if (Box == nullptr)
+				{
+					continue;
+				}
+				FBoxState BoxState;
+				BoxState.Location = Box->GetComponentLocation();
+				BoxState.Rotation = Box->GetComponentRotation();
+				// Unscaled extent pairs correctly with SetBoxExtent on restore.
+				BoxState.Extent = Box->GetUnscaledBoxExtent();
+				BoxState.CollisionEnabled = Box->GetCollisionEnabled();
+				BoxState.HitBoxResponse = Box->GetCollisionResponseToChannel(ECC_HitBox);
+				State.Boxes.Add(BoxPair.Key, BoxState);
+			}
+
+			Cached.Add(MoveTemp(State));
+		}
+	};
+}
 
 ULagCompensationComponent::ULagCompensationComponent() :
 	PartyCharacter(nullptr),
@@ -66,52 +186,43 @@ FFramePackage ULagCompensationComponent::FrameInterpolation(
 	const FFramePackage& YoungerFrame,
 	float HitTime)
 {
-	const float Distance = YoungerFrame.Time - OlderFrame.Time;
-	const float InterpolationFraction = FMath::Clamp((HitTime - OlderFrame.Time) - Distance, 0.0f, 1.0f);
+	const float Interval = YoungerFrame.Time - OlderFrame.Time;
+
+	// Normalized alpha across the bracketing interval. A degenerate interval
+	// (two frames at the same time) resolves to the younger frame.
+	const float Alpha = (Interval <= KINDA_SMALL_NUMBER)
+		? 1.0f
+		: FMath::Clamp((HitTime - OlderFrame.Time) / Interval, 0.0f, 1.0f);
 
 	FFramePackage InterpolatedFrame;
-
 	InterpolatedFrame.Time = HitTime;
 
 	for (auto& YoungerPair : YoungerFrame.HitBoxInfo)
 	{
 		const FName& BoxInfoName = YoungerPair.Key;
+		const FBoxInformation& YoungerBox = YoungerPair.Value;
 
-		const FBoxInformation& OlderBox = OlderFrame.HitBoxInfo[BoxInfoName];
-		const FBoxInformation& YoungerBox = YoungerFrame.HitBoxInfo[BoxInfoName];
+		// Safe lookup: a box missing from the older frame falls back to the
+		// younger box rather than asserting (R-10 missing-hitbox case).
+		const FBoxInformation* OlderBox = OlderFrame.HitBoxInfo.Find(BoxInfoName);
+		if (OlderBox == nullptr)
+		{
+			InterpolatedFrame.HitBoxInfo.Add(BoxInfoName, YoungerBox);
+			continue;
+		}
 
 		FBoxInformation InterpolatedBoxInfo;
-		InterpolatedBoxInfo.Location = FMath::VInterpTo(OlderBox.Location, YoungerBox.Location, 1.0f, InterpolationFraction);
-		InterpolatedBoxInfo.Rotation = FMath::RInterpTo(OlderBox.Rotation, YoungerBox.Rotation, 1.0f, InterpolationFraction);
+		InterpolatedBoxInfo.Location = FMath::Lerp(OlderBox->Location, YoungerBox.Location, Alpha);
+		// RInterpTo takes the shortest angular path (GetNormalized delta); a plain
+		// FRotator Lerp would sweep the long way across the +/-180 wrap. With
+		// DeltaTime = 1 the internal speed clamp is a no-op for Alpha in [0,1].
+		InterpolatedBoxInfo.Rotation = FMath::RInterpTo(OlderBox->Rotation, YoungerBox.Rotation, 1.0f, Alpha);
 		InterpolatedBoxInfo.BoxExtent = YoungerBox.BoxExtent;
-		
+
 		InterpolatedFrame.HitBoxInfo.Add(BoxInfoName, InterpolatedBoxInfo);
 	}
 
 	return InterpolatedFrame;
-}
-
-void ULagCompensationComponent::CacheBoxPositions(
-	const APartyCharacter* HitCharacter,
-	FFramePackage& OutFramePackage)
-{
-	if (HitCharacter == nullptr)
-	{
-		return;
-	}
-
-	for (auto& HitBoxPair : HitCharacter->HitCollisionBoxes)
-	{
-		if (HitBoxPair.Value != nullptr)
-		{
-			FBoxInformation BoxInfo;
-			BoxInfo.Location = HitBoxPair.Value->GetComponentLocation();
-			BoxInfo.Rotation = HitBoxPair.Value->GetComponentRotation();
-			BoxInfo.BoxExtent = HitBoxPair.Value->GetScaledBoxExtent();
-			OutFramePackage.HitBoxInfo.Add(HitBoxPair.Key, BoxInfo);
-			
-		}
-	}
 }
 
 void ULagCompensationComponent::MoveBoxes(
@@ -125,27 +236,15 @@ void ULagCompensationComponent::MoveBoxes(
 
 	for (auto& HitBoxPair : HitCharacter->HitCollisionBoxes)
 	{
-		HitBoxPair.Value->SetWorldLocation(Package.HitBoxInfo[HitBoxPair.Key].Location);
-		HitBoxPair.Value->SetWorldRotation(Package.HitBoxInfo[HitBoxPair.Key].Rotation);
-		HitBoxPair.Value->SetBoxExtent(Package.HitBoxInfo[HitBoxPair.Key].BoxExtent);
-	}
-}
-
-void ULagCompensationComponent::ResetBoxes(
-	const APartyCharacter* HitCharacter,
-	const FFramePackage& Package)
-{
-	if (HitCharacter == nullptr)
-	{
-		return;
-	}
-
-	for (auto& HitBoxPair : HitCharacter->HitCollisionBoxes)
-	{
-		HitBoxPair.Value->SetWorldLocation(Package.HitBoxInfo[HitBoxPair.Key].Location);
-		HitBoxPair.Value->SetWorldRotation(Package.HitBoxInfo[HitBoxPair.Key].Rotation);
-		HitBoxPair.Value->SetBoxExtent(Package.HitBoxInfo[HitBoxPair.Key].BoxExtent);
-		HitBoxPair.Value->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+		// Safe lookup: skip boxes absent from the snapshot instead of asserting.
+		const FBoxInformation* BoxInfo = Package.HitBoxInfo.Find(HitBoxPair.Key);
+		if (BoxInfo == nullptr || HitBoxPair.Value == nullptr)
+		{
+			continue;
+		}
+		HitBoxPair.Value->SetWorldLocation(BoxInfo->Location);
+		HitBoxPair.Value->SetWorldRotation(BoxInfo->Rotation);
+		HitBoxPair.Value->SetBoxExtent(BoxInfo->BoxExtent);
 	}
 }
 
@@ -163,40 +262,68 @@ FFramePackage ULagCompensationComponent::GetFrameToCheck(
 	APartyCharacter* HitCharacter,
 	const float HitTime)
 {
-	bool bReturn =
-	HitCharacter == nullptr ||
-	!HitCharacter->GetLagCompensationComponent() ||
-	!HitCharacter->GetLagCompensationComponent()->FrameHistory.GetHead() ||
-	!HitCharacter->GetLagCompensationComponent()->FrameHistory.GetTail();
-
-	if (bReturn)
+	if (HitCharacter == nullptr || !HitCharacter->GetLagCompensationComponent())
 	{
 		return FFramePackage();
 	}
-	
+
 	const TDoubleLinkedList<FFramePackage>& History = HitCharacter->GetLagCompensationComponent()->FrameHistory;
+	if (History.GetHead() == nullptr || History.GetTail() == nullptr)
+	{
+		return FFramePackage();
+	}
 
 	const float OldestHistoryTime = History.GetTail()->GetValue().Time;
 	const float NewestHistoryTime = History.GetHead()->GetValue().Time;
-	
-	if (OldestHistoryTime > HitTime)
+
+	// Section 9 out-of-range policy: older than the oldest frame OR newer than the
+	// newest frame is invalid in Slice 1 (do not clamp to the newest frame).
+	if (HitTime < OldestHistoryTime || HitTime > NewestHistoryTime)
 	{
 		return FFramePackage();
 	}
 
-	TDoubleLinkedList<FFramePackage>::TDoubleLinkedListNode* OlderFrame = History.GetHead();
-
+	// Exact frame match returns that frame directly (covers the single-frame case).
 	for (auto It = begin(History); It; ++It)
 	{
-		const auto CurrentFrame = *It;
-		if (CurrentFrame.Time <= HitTime)
+		if (FMath::IsNearlyEqual((*It).Time, HitTime, KINDA_SMALL_NUMBER))
 		{
-			OlderFrame = It.GetNode();
+			FFramePackage ExactFrame = *It;
+			ExactFrame.PartyCharacter = HitCharacter;
+			return ExactFrame;
 		}
 	}
 
+	// Bracketing pair: the NEWEST frame with Time <= HitTime is the older partner.
+	// History is newest-first, so walking head->tail the first qualifying node is
+	// the correct older frame; break immediately (the old code kept overwriting and
+	// landed on the oldest eligible frame).
+	TDoubleLinkedList<FFramePackage>::TDoubleLinkedListNode* OlderFrame = nullptr;
+	for (auto It = begin(History); It; ++It)
+	{
+		if ((*It).Time <= HitTime)
+		{
+			OlderFrame = It.GetNode();
+			break;
+		}
+	}
+
+	if (OlderFrame == nullptr)
+	{
+		return FFramePackage();
+	}
+
+	// GetPrevNode points toward the head (newer), giving the younger partner.
 	TDoubleLinkedList<FFramePackage>::TDoubleLinkedListNode* YoungerFrame = OlderFrame->GetPrevNode();
-	
+	if (YoungerFrame == nullptr)
+	{
+		// Older is the newest frame with no newer neighbor; exact matches are handled
+		// above, so fall back to that frame rather than dereferencing null.
+		FFramePackage SingleFrame = OlderFrame->GetValue();
+		SingleFrame.PartyCharacter = HitCharacter;
+		return SingleFrame;
+	}
+
 	FFramePackage FrameToCheck = FrameInterpolation(OlderFrame->GetValue(), YoungerFrame->GetValue(), HitTime);
 	FrameToCheck.PartyCharacter = HitCharacter;
 
@@ -219,20 +346,26 @@ FServerSideRewindResult ULagCompensationComponent::ConfirmHit(
 	const FVector_NetQuantize& TraceStart,
 	const FVector_NetQuantize& HitLocation)
 {
-	if (HitCharacter == nullptr)
+	// An empty snapshot means an invalid frame lookup (empty/single-frame/out-of-window).
+	if (HitCharacter == nullptr || Package.HitBoxInfo.Num() == 0)
 	{
 		return FServerSideRewindResult();
 	}
 
-	FFramePackage CurrentFrame;
-	CacheBoxPositions(HitCharacter, CurrentFrame);
+	// RAII guard restores hitbox transforms + collision and mesh collision on scope
+	// exit, including the miss path and any early return. Rewind temporarily mutates
+	// the character's boxes, hence the cast away from the nominal const parameter.
+	FScopedRewindRestore RestoreGuard(const_cast<APartyCharacter*>(HitCharacter));
+
 	MoveBoxes(HitCharacter, Package);
 	EnableCharacterMeshCollision(HitCharacter, ECollisionEnabled::NoCollision);
 
-	UBoxComponent* HeadBox = HitCharacter->HitCollisionBoxes[FName("head")];
-
-	HeadBox->SetCollisionEnabled(ECollisionEnabled::QueryAndPhysics);
-	HeadBox->SetCollisionResponseToChannel(ECC_HitBox, ECR_Block);
+	UBoxComponent* HeadBox = HitCharacter->HitCollisionBoxes.FindRef(FName("head"));
+	if (HeadBox != nullptr)
+	{
+		HeadBox->SetCollisionEnabled(ECollisionEnabled::QueryAndPhysics);
+		HeadBox->SetCollisionResponseToChannel(ECC_HitBox, ECR_Block);
+	}
 
 	FHitResult ConfirmHitResult;
 	const FVector TraceEnd = TraceStart + (HitLocation - TraceStart) * 1.25f;
@@ -273,8 +406,6 @@ FServerSideRewindResult ULagCompensationComponent::ConfirmHit(
 		}
 	}
 	
-	ResetBoxes(HitCharacter, CurrentFrame);
-	EnableCharacterMeshCollision(HitCharacter, ECollisionEnabled::QueryAndPhysics);
 	return FServerSideRewindResult{static_cast<bool>(ConfirmHitResult.bBlockingHit), bIsHeadshot};
 }
 
@@ -285,20 +416,25 @@ FServerSideRewindResult ULagCompensationComponent::ProjectileConfirmHit(
 	const FVector_NetQuantize100& InitVelocity,
 	float HitTime)
 {
-	if (HitCharacter == nullptr)
+	// An empty snapshot means an invalid frame lookup (empty/single-frame/out-of-window).
+	if (HitCharacter == nullptr || Package.HitBoxInfo.Num() == 0)
 	{
 		return FServerSideRewindResult();
 	}
 
-	FFramePackage CurrentFrame;
-	CacheBoxPositions(HitCharacter, CurrentFrame);
+	// RAII guard restores hitbox transforms + collision and mesh collision on scope
+	// exit, including the miss path and any early return.
+	FScopedRewindRestore RestoreGuard(const_cast<APartyCharacter*>(HitCharacter));
+
 	MoveBoxes(HitCharacter, Package);
 	EnableCharacterMeshCollision(HitCharacter, ECollisionEnabled::NoCollision);
 
-	UBoxComponent* HeadBox = HitCharacter->HitCollisionBoxes[FName("head")];
-
-	HeadBox->SetCollisionEnabled(ECollisionEnabled::QueryAndPhysics);
-	HeadBox->SetCollisionResponseToChannel(ECC_HitBox, ECR_Block);
+	UBoxComponent* HeadBox = HitCharacter->HitCollisionBoxes.FindRef(FName("head"));
+	if (HeadBox != nullptr)
+	{
+		HeadBox->SetCollisionEnabled(ECollisionEnabled::QueryAndPhysics);
+		HeadBox->SetCollisionResponseToChannel(ECC_HitBox, ECR_Block);
+	}
 
 	FPredictProjectilePathParams PathParams;
 	FPredictProjectilePathResult PathResult;
@@ -341,9 +477,6 @@ FServerSideRewindResult ULagCompensationComponent::ProjectileConfirmHit(
 			WasHit = true;
 		}
 	}
-	
-	ResetBoxes(HitCharacter, CurrentFrame);
-	EnableCharacterMeshCollision(HitCharacter, ECollisionEnabled::QueryAndPhysics);
 	
 	return FServerSideRewindResult{WasHit, WasHeadShot};
 }
@@ -395,26 +528,38 @@ FShotgunServerSideRewindResult ULagCompensationComponent::ShotgunConfirmHit(
 		return FShotgunServerSideRewindResult();
 	}
 
-	TArray<FFramePackage> CurrentFrames;
-	for (auto& Frame : FramePackages)
+	// Cache every character we rewind so the RAII guard restores all of them on
+	// scope exit (hit, miss, or early return). Invalid frames carry a null character.
+	TArray<APartyCharacter*> RewoundCharacters;
+	for (const FFramePackage& Frame : FramePackages)
 	{
-		if (Frame.PartyCharacter == nullptr)
+		if (Frame.PartyCharacter != nullptr && Frame.HitBoxInfo.Num() > 0)
+		{
+			RewoundCharacters.AddUnique(Frame.PartyCharacter);
+		}
+	}
+	FScopedRewindRestore RestoreGuard(RewoundCharacters);
+
+	// Move boxes to historical transforms and enable head boxes for the head pass.
+	for (const FFramePackage& Frame : FramePackages)
+	{
+		if (Frame.PartyCharacter == nullptr || Frame.HitBoxInfo.Num() == 0)
 		{
 			continue;
 		}
-		
-		FFramePackage CurrentFrame;
-		CurrentFrame.PartyCharacter = Frame.PartyCharacter;
-		CacheBoxPositions(Frame.PartyCharacter, CurrentFrame);
+
 		MoveBoxes(Frame.PartyCharacter, Frame);
 		EnableCharacterMeshCollision(Frame.PartyCharacter, ECollisionEnabled::NoCollision);
-		CurrentFrames.Add(CurrentFrame);
 
-		UBoxComponent* HeadBox = Frame.PartyCharacter->HitCollisionBoxes[FName("head")];
-		HeadBox->SetCollisionEnabled(ECollisionEnabled::QueryAndPhysics);
-		HeadBox->SetCollisionResponseToChannel(ECC_HitBox, ECR_Block);
+		UBoxComponent* HeadBox = Frame.PartyCharacter->HitCollisionBoxes.FindRef(FName("head"));
+		if (HeadBox != nullptr)
+		{
+			HeadBox->SetCollisionEnabled(ECollisionEnabled::QueryAndPhysics);
+			HeadBox->SetCollisionResponseToChannel(ECC_HitBox, ECR_Block);
+		}
 	}
 
+	// Head pass. Counting is unchanged here; hit-actor identity validation is R-07.
 	for (auto& HitLocation : HitLocations)
 	{
 		FHitResult ConfirmHitResult;
@@ -440,9 +585,10 @@ FShotgunServerSideRewindResult ULagCompensationComponent::ShotgunConfirmHit(
 		}
 	}
 
-	for (auto& Frame : FramePackages)
+	// Enable body boxes (disable head) for the body pass.
+	for (const FFramePackage& Frame : FramePackages)
 	{
-		if (Frame.PartyCharacter == nullptr)
+		if (Frame.PartyCharacter == nullptr || Frame.HitBoxInfo.Num() == 0)
 		{
 			continue;
 		}
@@ -456,10 +602,14 @@ FShotgunServerSideRewindResult ULagCompensationComponent::ShotgunConfirmHit(
 			}
 		}
 
-		UBoxComponent* HeadBox = Frame.PartyCharacter->HitCollisionBoxes[FName("head")];
-		HeadBox->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+		UBoxComponent* HeadBox = Frame.PartyCharacter->HitCollisionBoxes.FindRef(FName("head"));
+		if (HeadBox != nullptr)
+		{
+			HeadBox->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+		}
 	}
 
+	// Body pass. Counting is unchanged here; hit-actor identity validation is R-07.
 	for (auto& HitLocation : HitLocations)
 	{
 		FHitResult ConfirmHitResult;
@@ -485,12 +635,6 @@ FShotgunServerSideRewindResult ULagCompensationComponent::ShotgunConfirmHit(
 		}
 	}
 
-	for (auto& Frame : CurrentFrames)
-	{
-		ResetBoxes(Frame.PartyCharacter, Frame);
-		EnableCharacterMeshCollision(Frame.PartyCharacter, ECollisionEnabled::QueryAndPhysics);
-	}
-
 	return ShotgunResult;
 }
 
@@ -512,21 +656,49 @@ void ULagCompensationComponent::ShotgunServerScoreRequest_Implementation(
 {
 	FShotgunServerSideRewindResult Confirm = ShotgunServerSideRewind(HitCharacters, TraceStart, HitLocations, HitTime);
 
-	for (auto HitCharacter : HitCharacters)
+	// Damage stats come from the SHOOTER's weapon, not the victim's.
+	if (PartyCharacter == nullptr)
 	{
-		float TotalDamage = 0.0f;
-		if (HitCharacter  && HitCharacter->GetEquippedWeapon())
+		return;
+	}
+	AWeapon* ShooterWeapon = PartyCharacter->GetEquippedWeapon();
+	if (ShooterWeapon == nullptr)
+	{
+		return;
+	}
+	AController* InstigatorController = PartyCharacter->GetController();
+
+	for (APartyCharacter* HitCharacter : HitCharacters)
+	{
+		if (HitCharacter == nullptr)
 		{
-			AWeapon* EquippedWeapon = HitCharacter->GetEquippedWeapon(); 
-			TotalDamage += Confirm.HeadShots[HitCharacter] * EquippedWeapon->GetDamage();
-			TotalDamage += Confirm.BodyShots[HitCharacter] * EquippedWeapon->GetHeadshotDamage();
+			continue;
+		}
+
+		// Find() avoids the missing-key assert operator[] would trigger for a victim
+		// with only head or only body pellets confirmed. Mapping matches the client:
+		// head pellets x HeadshotDamage, body pellets x Damage.
+		float TotalDamage = 0.0f;
+		if (const uint32* HeadCount = Confirm.HeadShots.Find(HitCharacter))
+		{
+			TotalDamage += static_cast<float>(*HeadCount) * ShooterWeapon->GetHeadshotDamage();
+		}
+		if (const uint32* BodyCount = Confirm.BodyShots.Find(HitCharacter))
+		{
+			TotalDamage += static_cast<float>(*BodyCount) * ShooterWeapon->GetDamage();
+		}
+
+		// Skip zero-damage results.
+		if (TotalDamage <= 0.0f)
+		{
+			continue;
 		}
 
 		UGameplayStatics::ApplyDamage(
 			HitCharacter,
 			TotalDamage,
-			PartyCharacter->GetController(),
-			PartyCharacter->GetEquippedWeapon(),
+			InstigatorController,
+			ShooterWeapon,
 			UDamageType::StaticClass()
 		);
 	}
