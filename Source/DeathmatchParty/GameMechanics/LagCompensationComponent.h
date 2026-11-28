@@ -3,6 +3,7 @@
 #include "CoreMinimal.h"
 #include "Characters/PartyCharacter.h"
 #include "Components/ActorComponent.h"
+#include "GameMechanics/LagCompensationTypes.h"
 #include "LagCompensationComponent.generated.h"
 
 class APartyPlayerController;
@@ -31,21 +32,6 @@ struct FShotgunServerSideRewindResult
 
 	UPROPERTY()
 	TMap<APartyCharacter*, uint32> BodyShots;
-};
-
-USTRUCT(BlueprintType)
-struct FBoxInformation
-{
-	GENERATED_BODY()
-
-	UPROPERTY()
-	FVector Location = FVector::ZeroVector;
-
-	UPROPERTY()
-	FRotator Rotation = FRotator::ZeroRotator;
-
-	UPROPERTY()
-	FVector BoxExtent = FVector::ZeroVector;
 };
 
 USTRUCT(BlueprintType)
