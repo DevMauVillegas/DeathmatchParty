@@ -445,6 +445,17 @@ void APartyPlayerController::HandleCooldown()
 		if (auto Combat = PC->GetCombatComponent())
 		{
 			Combat->FireButtonPressed(false);
+
+			// A player scoped when the timer expires would otherwise stay locked in
+			// the scope overlay (Aim input is gated by bDisabledGameplay), hiding the
+			// cooldown announcement. Stop aiming for the locally controlled character
+			// so the scope hides (walk speed resets and the server syncs when a weapon
+			// is equipped). Runs on both the listen-server host (OnMatchStateSet) and
+			// remote clients (OnRep_MatchState).
+			if (PC->IsLocallyControlled())
+			{
+				PC->StopAiming();
+			}
 		}
 	}
 }

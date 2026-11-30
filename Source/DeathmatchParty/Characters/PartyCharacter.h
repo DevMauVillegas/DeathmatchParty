@@ -342,6 +342,11 @@ public:
 	void DropOrDestroyWeapon(AWeapon* Weapon);
 	void DropOrDestroyWeapons();
 	bool IsAiming() const;
+	// Force-stop aiming: hides the sniper scope for the local player regardless of the
+	// equipped weapon, resets walk speed and syncs the server when a weapon is equipped.
+	// Used when gameplay is disabled (e.g. match Cooldown) so a scoped player is not left
+	// stuck in the scope overlay. No-op when not aiming.
+	void StopAiming();
 	bool IsWeaponEquipped() const;
 	bool IsHoldingTheFlag() const;
 	

@@ -791,6 +791,37 @@ bool APartyCharacter::IsAiming() const
 	return (CombatComponent && CombatComponent->bAiming);
 }
 
+void APartyCharacter::StopAiming()
+{
+	if (!CombatComponent || !CombatComponent->bAiming)
+	{
+		return;
+	}
+
+	// Reset aiming state and sync the server through the canonical path when a weapon
+	// is equipped (SetAiming dereferences EquippedWeapon for a locally controlled
+	// character, hence the guard). With no weapon, just clear the aiming flag.
+	if (CombatComponent->EquippedWeapon)
+	{
+		CombatComponent->SetAiming(false);
+	}
+	else
+	{
+		CombatComponent->bAiming = false;
+		CombatComponent->bAimButtonPressed = false;
+	}
+
+	// Hide the scope for the local player regardless of the currently equipped weapon.
+	// SetAiming only hides it for a sniper, but the player may have swapped to a backup
+	// weapon while scoped (bAiming stays true), so rely on the same unconditional hide
+	// the elimination path uses. A second false call after SetAiming's sniper hide is
+	// an idempotent visibility set.
+	if (IsLocallyControlled())
+	{
+		ShowSniperScopeWidget(false);
+	}
+}
+
 
 void APartyCharacter::ServerEquippedButtonPressed_Implementation()
 {
