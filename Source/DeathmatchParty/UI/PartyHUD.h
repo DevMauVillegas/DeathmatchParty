@@ -54,7 +54,7 @@ class DEATHMATCHPARTY_API APartyHUD : public AHUD, public IPartyHUDInterface
 	GENERATED_BODY()
 
 	UPROPERTY()
-	APartyPlayerController* PartyPlayerController;
+	APartyPlayerController* PartyPlayerController = nullptr;
 	
 	FHUDPackage HUDPackage;
 
@@ -110,10 +110,10 @@ public:
 	TSubclassOf<UUserWidget> WarmupWidgetClass;
 
 	UPROPERTY()
-	UWarmupAnnouncement* WarmupWidget;
+	UWarmupAnnouncement* WarmupWidget = nullptr;
 	
 	UPROPERTY()
-	UCharacterOverlay* CharacterOverlay;
+	UCharacterOverlay* CharacterOverlay = nullptr;
 
 	bool bShowTeamScores;
 

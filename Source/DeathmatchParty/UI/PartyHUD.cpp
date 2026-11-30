@@ -81,7 +81,13 @@ void APartyHUD::AddCharacterOverlay()
 	{
 		CharacterOverlay->AddToViewport();
 
-		WarmupWidget->SetVisibility(ESlateVisibility::Hidden);
+		// WarmupWidget only exists if AddAnnouncement ran during WaitingToStart.
+		// A mid-game join (match already InProgress) never creates it, so guard
+		// the dereference instead of crashing.
+		if (WarmupWidget)
+		{
+			WarmupWidget->SetVisibility(ESlateVisibility::Hidden);
+		}
 	}
 }
 
@@ -201,7 +207,10 @@ void APartyHUD::SetMatchTime(float NewTimerValue)
 
 void APartyHUD::HandleCooldown()
 {
-	CharacterOverlay->RemoveFromParent();
+	if (CharacterOverlay)
+	{
+		CharacterOverlay->RemoveFromParent();
+	}
 	if (WarmupWidget && WarmupWidget->WarmupText)
 	{
 		WarmupWidget->SetVisibility(ESlateVisibility::Visible);
@@ -282,6 +291,14 @@ void APartyHUD::HideTeamUIElements()
 
 void APartyHUD::SetAnnouncementCountdown(const float NewAnnouncementCountdownTime)
 {
+	// A mid-game joiner never creates WarmupWidget (AddAnnouncement only runs in
+	// WaitingToStart), yet the per-second countdown still ticks during Cooldown.
+	// Guard the widget so that path cannot null-deref.
+	if (WarmupWidget == nullptr)
+	{
+		return;
+	}
+
 	if (NewAnnouncementCountdownTime < 0.0f)
 	{
 		WarmupWidget->WarmupCountdown->SetText(FText());
