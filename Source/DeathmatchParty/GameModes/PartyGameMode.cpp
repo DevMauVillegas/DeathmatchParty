@@ -1,8 +1,10 @@
 #include "PartyGameMode.h"
 
 #include "Characters/PartyCharacter.h"
+#include "DeathmatchPartyLog.h"
 #include "GameFramework/PlayerStart.h"
 #include "GameState/PartyGameState.h"
+#include "HAL/IConsoleManager.h"
 #include "Kismet/GameplayStatics.h"
 #include "PlayerController/PartyPlayerController.h"
 #include "PlayerState/PartyPlayerState.h"
@@ -11,6 +13,17 @@ namespace MatchState
 {
 	const FName Cooldown = FName("Cooldown");
 }
+
+#if !UE_BUILD_SHIPPING
+// Test-only seam: lets Tools/TwoPlayerTest.ps1 shorten the match so the headless
+// two-player regression does not wait out the full BP match duration. Default -1
+// leaves normal play unchanged. Compiled out in shipping builds.
+static TAutoConsoleVariable<float> CVarTestMatchTimeOverride(
+	TEXT("dp.Test.MatchTimeOverride"),
+	-1.0f,
+	TEXT("Test-only: when >= 0, overrides APartyGameMode::MatchTime at BeginPlay. Used by Tools/TwoPlayerTest.ps1."),
+	ECVF_Default);
+#endif
 
 APartyGameMode::APartyGameMode()
 {
@@ -34,6 +47,17 @@ void APartyGameMode::BeginPlay()
 	Super::BeginPlay();
 
 	LevelStartingTime = GetWorld()->GetTimeSeconds();
+
+#if !UE_BUILD_SHIPPING
+	// Applied after Super::BeginPlay (which dispatches the Blueprint ReceiveBeginPlay),
+	// so the test override wins over any BP-set MatchTime for the whole match.
+	const float TestMatchTimeOverride = CVarTestMatchTimeOverride.GetValueOnGameThread();
+	if (TestMatchTimeOverride >= 0.0f)
+	{
+		MatchTime = TestMatchTimeOverride;
+		UE_LOG(LogDeathmatchParty, Display, TEXT("Test match time override active: MatchTime=%.1fs"), MatchTime);
+	}
+#endif
 }
 
 void APartyGameMode::OnMatchStateSet()

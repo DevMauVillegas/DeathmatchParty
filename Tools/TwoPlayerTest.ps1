@@ -8,8 +8,17 @@ This exercises the ClientJoinMidgame -> HandleMatchHasStarted / SetAnnouncementC
 paths where a joiner has no WarmupWidget. Uses the IP net driver + Null OSS so it
 does not depend on Steam.
 
+The server match duration is overridden to -MatchTimeSec (default 25) via the
+test-only CVar dp.Test.MatchTimeOverride, so a full run finishes in ~1 minute
+instead of waiting out the BP match (~150 s). Do not set it below ~20 s: the
+headless client needs ~18 s to join, and the join MUST land during InProgress
+to exercise the reported crash path. The harness enforces this and FAILS if the
+joiner arrives after the server has already reached Cooldown.
+
 Asserts (exit 1 if any fails):
+  - server applied the match time override (log line present)
   - server reaches InProgress BEFORE the client joins
+  - joiner arrives during InProgress (server not yet in Cooldown at join)
   - server logs "Join succeeded"
   - client loads the target map
   - server reaches Cooldown (joiner survives the cooldown countdown)
@@ -24,13 +33,18 @@ On any FAIL the current logs are preserved as twoplayer_*_fail.log in the temp d
 Usage:
   powershell -ExecutionPolicy Bypass -File Tools\TwoPlayerTest.ps1
   powershell -ExecutionPolicy Bypass -File Tools\TwoPlayerTest.ps1 -Map /Game/Assets/Maps/PartyMap
+  powershell -ExecutionPolicy Bypass -File Tools\TwoPlayerTest.ps1 -MatchTimeSec 30
 Logs: %LOCALAPPDATA%\Temp\opencode\twoplayer_server.log / twoplayer_client.log
 #>
 param(
 	[string]$Map = "/Game/Assets/Maps/PickUpGym",
 	[int]$Port = 7777,
-	[int]$CooldownTimeoutSec = 170
+	[int]$MatchTimeSec = 25,
+	[int]$CooldownTimeoutSec = 0
 )
+
+# Auto-scale the Cooldown wait to the overridden match length unless set explicitly.
+if ($CooldownTimeoutSec -le 0) { $CooldownTimeoutSec = $MatchTimeSec + 45 }
 
 $ErrorActionPreference = "Stop"
 $UE   = "C:\Program Files\Epic Games\UE_5.7\Engine\Binaries\Win64\UnrealEditor-Cmd.exe"
@@ -68,7 +82,7 @@ function Preserve-FailLogs {
 }
 
 Write-Host "[1/5] Starting listen server on $Map (port $Port)..."
-$serverArgString = "`"$Proj`" `"$Map`?listen`" -game -unattended -nopause -nosplash -log -FORCELOGFLUSH `"-abslog=$ServerLog`" -port=$Port `"$NetOverride`" `"$OssOverride`""
+$serverArgString = "`"$Proj`" `"$Map`?listen`" -game -unattended -nopause -nosplash -log -FORCELOGFLUSH `"-abslog=$ServerLog`" -port=$Port `"$NetOverride`" `"$OssOverride`" `"-dpcvars=dp.Test.MatchTimeOverride=$MatchTimeSec`""
 $server = Start-Process -FilePath $UE -ArgumentList $serverArgString -PassThru -WindowStyle Hidden
 
 Write-Host "[2/5] Waiting for server match to reach InProgress..."
@@ -79,6 +93,14 @@ if (-not $inProgress) {
 	Write-Host "RESULT: FAIL - server never reached InProgress." -ForegroundColor Red
 	exit 1
 }
+$overrideApplied = Scan-Log $ServerLog "Test match time override active"
+if (-not $overrideApplied) {
+	Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
+	Preserve-FailLogs
+	Write-Host "RESULT: FAIL - match time override was not applied (dp.Test.MatchTimeOverride)." -ForegroundColor Red
+	exit 1
+}
+Write-Host "      Match time override applied: ${MatchTimeSec}s."
 
 Write-Host "[3/5] Joining client mid-game (127.0.0.1:$Port)..."
 $clientArgString = "`"$Proj`" `"127.0.0.1:$Port`" -game -unattended -nopause -nosplash -log -FORCELOGFLUSH `"-abslog=$ClientLog`" `"$NetOverride`" `"$OssOverride`""
@@ -94,7 +116,20 @@ if (-not $joined -or -not $clientIn) {
 	Write-Host "RESULT: FAIL - client did not join mid-game (joined=$joined clientMap=$clientIn)." -ForegroundColor Red
 	exit 1
 }
-Write-Host "      Client joined mid-game and loaded $mapName."
+# The join MUST land during InProgress to exercise the Q-001 crash path
+# (ClientJoinMidgame -> HandleMatchHasStarted). If the server already reached
+# Cooldown by the time the joiner arrived, the tuned match length was too short
+# (or join latency too high) and the regression coverage is lost. Fail loudly
+# rather than passing on a Cooldown join.
+$joinedTooLate = Scan-Log $ServerLog "Match State Changed from InProgress to Cooldown"
+if ($joinedTooLate) {
+	Stop-Process -Id $client.Id -Force -ErrorAction SilentlyContinue
+	Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
+	Preserve-FailLogs
+	Write-Host "RESULT: FAIL - joiner arrived after Cooldown; mid-game join coverage lost (raise -MatchTimeSec)." -ForegroundColor Red
+	exit 1
+}
+Write-Host "      Client joined mid-game during InProgress and loaded $mapName."
 
 Write-Host "[4/5] Waiting for server to reach Cooldown (up to $CooldownTimeoutSec s)..."
 $deadline = (Get-Date).AddSeconds($CooldownTimeoutSec)
@@ -135,7 +170,7 @@ $failed = ($serverCrash -or $clientCrash -or -not $cooldown -or $diedEarly -or -
 if ($failed) { Preserve-FailLogs }
 
 Write-Host "`n----- Server milestones -----"
-Scan-Log $ServerLog "IpNetDriver listening|Bringing World|Match State Changed|Join succeeded" | ForEach-Object { $_.Line }
+Scan-Log $ServerLog "IpNetDriver listening|Bringing World|Match State Changed|Join succeeded|Test match time override" | ForEach-Object { $_.Line }
 Write-Host "`n----- Client milestones -----"
 Scan-Log $ClientLog "Bringing World|Match State Changed|Join" | ForEach-Object { $_.Line }
 Write-Host "`n----- Error: lines (review) -----"
