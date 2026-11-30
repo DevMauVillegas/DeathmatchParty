@@ -138,15 +138,21 @@ void ULagCompensationComponent::SaveFramePackage()
 {
 	FFramePackage ThisFrame;
 	SaveFramePackage(ThisFrame);
-	FrameHistory.AddHead(ThisFrame);
 
-	float HistoryLength = FrameHistory.GetHead()->GetValue().Time - FrameHistory.GetTail()->GetValue().Time;
+	// The buffer stores pure snapshots (time + hitbox transforms, no actor
+	// identity). GetFrameToCheck re-attaches the hit character for the
+	// validation paths; R-04 removes FFramePackage from the pipeline entirely.
+	FFrameSnapshot Snapshot;
+	Snapshot.Time = ThisFrame.Time;
+	// Move the map: the list node copy is unavoidable (AddHead takes a const
+	// ref), so moving here keeps the baseline one-copy-per-tick cost. ThisFrame
+	// is local and only its Time is read afterwards.
+	Snapshot.HitBoxInfo = MoveTemp(ThisFrame.HitBoxInfo);
+	FrameHistory.AddFrame(Snapshot);
 
-	while (HistoryLength > MaxRecordTime)
-	{
-		FrameHistory.RemoveNode(FrameHistory.GetTail());
-		HistoryLength = FrameHistory.GetHead()->GetValue().Time - FrameHistory.GetTail()->GetValue().Time;
-	}
+	// Pruning against the just-recorded frame's time is exactly the previous
+	// head-to-tail span check (the new frame is the head).
+	FrameHistory.Prune(MaxRecordTime, ThisFrame.Time);
 }
 
 void ULagCompensationComponent::TickComponent(
@@ -179,50 +185,6 @@ void ULagCompensationComponent::SaveFramePackage(FFramePackage& FramePackage)
 			FramePackage.HitBoxInfo.Add(BoxPair.Key, BoxInformation);
 		}
 	}
-}
-
-FFramePackage ULagCompensationComponent::FrameInterpolation(
-	const FFramePackage& OlderFrame,
-	const FFramePackage& YoungerFrame,
-	float HitTime)
-{
-	const float Interval = YoungerFrame.Time - OlderFrame.Time;
-
-	// Normalized alpha across the bracketing interval. A degenerate interval
-	// (two frames at the same time) resolves to the younger frame.
-	const float Alpha = (Interval <= KINDA_SMALL_NUMBER)
-		? 1.0f
-		: FMath::Clamp((HitTime - OlderFrame.Time) / Interval, 0.0f, 1.0f);
-
-	FFramePackage InterpolatedFrame;
-	InterpolatedFrame.Time = HitTime;
-
-	for (auto& YoungerPair : YoungerFrame.HitBoxInfo)
-	{
-		const FName& BoxInfoName = YoungerPair.Key;
-		const FBoxInformation& YoungerBox = YoungerPair.Value;
-
-		// Safe lookup: a box missing from the older frame falls back to the
-		// younger box rather than asserting (R-10 missing-hitbox case).
-		const FBoxInformation* OlderBox = OlderFrame.HitBoxInfo.Find(BoxInfoName);
-		if (OlderBox == nullptr)
-		{
-			InterpolatedFrame.HitBoxInfo.Add(BoxInfoName, YoungerBox);
-			continue;
-		}
-
-		FBoxInformation InterpolatedBoxInfo;
-		InterpolatedBoxInfo.Location = FMath::Lerp(OlderBox->Location, YoungerBox.Location, Alpha);
-		// RInterpTo takes the shortest angular path (GetNormalized delta); a plain
-		// FRotator Lerp would sweep the long way across the +/-180 wrap. With
-		// DeltaTime = 1 the internal speed clamp is a no-op for Alpha in [0,1].
-		InterpolatedBoxInfo.Rotation = FMath::RInterpTo(OlderBox->Rotation, YoungerBox.Rotation, 1.0f, Alpha);
-		InterpolatedBoxInfo.BoxExtent = YoungerBox.BoxExtent;
-
-		InterpolatedFrame.HitBoxInfo.Add(BoxInfoName, InterpolatedBoxInfo);
-	}
-
-	return InterpolatedFrame;
 }
 
 void ULagCompensationComponent::MoveBoxes(
@@ -267,64 +229,19 @@ FFramePackage ULagCompensationComponent::GetFrameToCheck(
 		return FFramePackage();
 	}
 
-	const TDoubleLinkedList<FFramePackage>& History = HitCharacter->GetLagCompensationComponent()->FrameHistory;
-	if (History.GetHead() == nullptr || History.GetTail() == nullptr)
+	// Storage, the section 9 out-of-range policy, exact-match lookup,
+	// bracketing, and interpolation live in FFrameHistoryBuffer (R-03).
+	// An invalid lookup yields an empty package, which the ConfirmHit paths
+	// reject — same contract as before the extraction.
+	FFrameLookupResult Lookup;
+	if (!HitCharacter->GetLagCompensationComponent()->FrameHistory.FindBracketingFrames(HitTime, Lookup))
 	{
 		return FFramePackage();
 	}
 
-	const float OldestHistoryTime = History.GetTail()->GetValue().Time;
-	const float NewestHistoryTime = History.GetHead()->GetValue().Time;
-
-	// Section 9 out-of-range policy: older than the oldest frame OR newer than the
-	// newest frame is invalid in Slice 1 (do not clamp to the newest frame).
-	if (HitTime < OldestHistoryTime || HitTime > NewestHistoryTime)
-	{
-		return FFramePackage();
-	}
-
-	// Exact frame match returns that frame directly (covers the single-frame case).
-	for (auto It = begin(History); It; ++It)
-	{
-		if (FMath::IsNearlyEqual((*It).Time, HitTime, KINDA_SMALL_NUMBER))
-		{
-			FFramePackage ExactFrame = *It;
-			ExactFrame.PartyCharacter = HitCharacter;
-			return ExactFrame;
-		}
-	}
-
-	// Bracketing pair: the NEWEST frame with Time <= HitTime is the older partner.
-	// History is newest-first, so walking head->tail the first qualifying node is
-	// the correct older frame; break immediately (the old code kept overwriting and
-	// landed on the oldest eligible frame).
-	TDoubleLinkedList<FFramePackage>::TDoubleLinkedListNode* OlderFrame = nullptr;
-	for (auto It = begin(History); It; ++It)
-	{
-		if ((*It).Time <= HitTime)
-		{
-			OlderFrame = It.GetNode();
-			break;
-		}
-	}
-
-	if (OlderFrame == nullptr)
-	{
-		return FFramePackage();
-	}
-
-	// GetPrevNode points toward the head (newer), giving the younger partner.
-	TDoubleLinkedList<FFramePackage>::TDoubleLinkedListNode* YoungerFrame = OlderFrame->GetPrevNode();
-	if (YoungerFrame == nullptr)
-	{
-		// Older is the newest frame with no newer neighbor; exact matches are handled
-		// above, so fall back to that frame rather than dereferencing null.
-		FFramePackage SingleFrame = OlderFrame->GetValue();
-		SingleFrame.PartyCharacter = HitCharacter;
-		return SingleFrame;
-	}
-
-	FFramePackage FrameToCheck = FrameInterpolation(OlderFrame->GetValue(), YoungerFrame->GetValue(), HitTime);
+	FFramePackage FrameToCheck;
+	FrameToCheck.Time = Lookup.Frame.Time;
+	FrameToCheck.HitBoxInfo = MoveTemp(Lookup.Frame.HitBoxInfo);
 	FrameToCheck.PartyCharacter = HitCharacter;
 
 	return FrameToCheck;

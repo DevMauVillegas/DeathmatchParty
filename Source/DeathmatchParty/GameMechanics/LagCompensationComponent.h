@@ -3,6 +3,7 @@
 #include "CoreMinimal.h"
 #include "Characters/PartyCharacter.h"
 #include "Components/ActorComponent.h"
+#include "GameMechanics/FrameHistory.h"
 #include "GameMechanics/LagCompensationTypes.h"
 #include "LagCompensationComponent.generated.h"
 
@@ -54,7 +55,8 @@ class DEATHMATCHPARTY_API ULagCompensationComponent : public UActorComponent
 {
 	GENERATED_BODY()
 
-	TDoubleLinkedList<FFramePackage> FrameHistory;
+	/** Frame storage, pruning, bracketing lookup, and interpolation (R-03). */
+	FFrameHistoryBuffer FrameHistory;
 
 	UPROPERTY(EditAnywhere)
 	float MaxRecordTime = 0.5f;
@@ -73,11 +75,6 @@ protected:
 	void SaveFramePackage();
 
 	void SaveFramePackage(FFramePackage& FramePackage);
-
-	FFramePackage FrameInterpolation(
-		const FFramePackage& OlderFrame,
-		const FFramePackage& YoungerFrame,
-		float HitTime);
 	
 	void MoveBoxes(
 		const APartyCharacter* HitCharacter,
