@@ -90,6 +90,17 @@ void APartyCharacter::BeginPlay()
 	{
 		AttributeSet = AbilitySystemComponent->GetSet<UPartyAttributeSet>();
 		BindAttributeChangeDelegates();
+
+		// Seed the local HUD from the current attribute values. On clients the
+		// initial attribute replication can arrive before the change delegates are
+		// bound, so the delegates alone do not guarantee a first-spawn seed. No-op
+		// until the controller/HUD is ready; the controller re-seeds when the
+		// character overlay is added at match start.
+		if (IsLocallyControlled())
+		{
+			UpdateHUDHealth();
+			UpdateHUDShield();
+		}
 	}
 
 	if (HasAuthority())
@@ -370,7 +381,11 @@ void APartyCharacter::SetSpawnPoint()
 
 void APartyCharacter::UpdateHUDHealth()
 {
-	if (CachedPartyPlayerController && AttributeSet)
+	// Only the locally controlled pawn writes to the local HUD. Remote pawns also
+	// replicate attribute changes to this machine; their controllers are not local
+	// (null on clients, HUD-less proxies on the server) and must never overwrite the
+	// local player's display.
+	if (IsLocallyControlled() && CachedPartyPlayerController && AttributeSet)
 	{
 		CachedPartyPlayerController->SetHUDHealth(AttributeSet->GetHealth(), AttributeSet->GetMaxHealth());
 	}
@@ -378,7 +393,7 @@ void APartyCharacter::UpdateHUDHealth()
 
 void APartyCharacter::UpdateHUDShield()
 {
-	if (CachedPartyPlayerController && AttributeSet)
+	if (IsLocallyControlled() && CachedPartyPlayerController && AttributeSet)
 	{
 		CachedPartyPlayerController->SetHUDShield(AttributeSet->GetShield(), AttributeSet->GetMaxShield());
 	}
@@ -602,6 +617,25 @@ void APartyCharacter::PossessedBy(AController* NewController)
 
 	SpawnDefaultWeapon();
 	UpdateHUDAmmo();
+}
+
+void APartyCharacter::OnRep_Controller()
+{
+	Super::OnRep_Controller();
+
+	// On clients the Controller property replicates after PostInitializeComponents
+	// ran, and PossessedBy is server-only, so this is the first point where the
+	// cached controller used by the HUD update paths is available. Without it the
+	// cache stays null and every attribute-driven HUD write is a no-op.
+	CachedPartyPlayerController = Cast<APartyPlayerController>(Controller);
+
+	// Seed the local HUD from the current attribute values. Safe no-ops if the
+	// attribute set or the HUD is not ready yet; later seeds cover those orderings.
+	if (IsLocallyControlled())
+	{
+		UpdateHUDHealth();
+		UpdateHUDShield();
+	}
 }
 
 void APartyCharacter::OnPlayerStateChanged(APlayerState* NewPlayerState, APlayerState* OldPlayerState)

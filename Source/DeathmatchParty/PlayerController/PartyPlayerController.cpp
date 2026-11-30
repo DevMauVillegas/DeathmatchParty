@@ -379,18 +379,43 @@ void APartyPlayerController::HandleMatchHasStarted(bool bTeamsMatch/* = false*/)
 	{
 		PartyHUD->AddCharacterOverlay();
 
-		if (!HasAuthority())
+		// Seed health/shield from the possessed pawn now that the overlay exists.
+		// OnPossess only runs on the server, and a client's early attribute
+		// rep-notifies can arrive before the HUD is ready; re-seeding here is
+		// idempotent on the host and completes initialization on the client. A
+		// mid-game joiner whose pawn has not replicated yet is seeded when the
+		// pawn's BeginPlay runs.
+		if (const APartyCharacter* PartyCharacter = Cast<APartyCharacter>(GetPawn());
+			PartyCharacter && PartyCharacter->GetAttributeSet())
 		{
-			return;
+			SetHUDHealth(PartyCharacter->GetAttributeSet()->GetHealth(), PartyCharacter->GetAttributeSet()->GetMaxHealth());
+			SetHUDShield(PartyCharacter->GetAttributeSet()->GetShield(), PartyCharacter->GetAttributeSet()->GetMaxShield());
 		}
-		
-		if (bTeamsMatch)
+
+		if (HasAuthority())
 		{
-			InitTeamScores();
+			if (bTeamsMatch)
+			{
+				InitTeamScores();
+			}
+			else
+			{
+				HideTeamUIElements();
+			}
 		}
 		else
 		{
-			HideTeamUIElements();
+			// Clients initialize the team display from the replicated flag and the
+			// replicated GameState scores. The initial score/flag rep-notifies can
+			// arrive before PartyHUD is cached, so they cannot be relied on alone.
+			if (bShowTeamScores)
+			{
+				PartyHUD->ShowTeamScoresUpdated(true);
+			}
+			else
+			{
+				HideTeamUIElements();
+			}
 		}
 	}
 }
@@ -500,6 +525,14 @@ void APartyPlayerController::ServerCheckMatchState_Implementation()
 		CooldownTime = GM->CooldownTime;
 		
 		MatchState = GM->GetMatchState();
+
+		// A PC created after the InProgress transition never went through
+		// HandleMatchHasStarted, so its replicated bShowTeamScores would stay at
+		// the default false and a late joiner would never see the team display.
+		// Initialize it from the active mode; the client converges whether this
+		// property or the ClientJoinMidgame RPC arrives first.
+		bShowTeamScores = GM->bIsTeamMatch;
+
 		ClientJoinMidgame(MatchState, WarmUpTime, MatchTime, LevelStartingTime, CooldownTime);
 	}
 	

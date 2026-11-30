@@ -39,6 +39,9 @@ class DEATHMATCHPARTY_API APartyCharacter : public ACharacter, public IInteractW
 	GENERATED_BODY()
 
 	virtual void PossessedBy(AController* NewController) override;
+	// Client-side counterpart to PossessedBy: Controller replicates after the pawn
+	// spawns, so PostInitializeComponents cannot cache it on clients.
+	virtual void OnRep_Controller() override;
 	
 	virtual void OnPlayerStateChanged(APlayerState* NewPlayerState, APlayerState* OldPlayerState) override;
 	

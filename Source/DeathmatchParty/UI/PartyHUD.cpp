@@ -174,7 +174,14 @@ void APartyHUD::ElimAnnouncementTimerFinished(UElimAnnouncement* ElementToRemove
 
 void APartyHUD::SetShield(const float Current, const float Max)
 {
-	const float ShieldPercent = Current / Max;
+	// The overlay is created in BeginPlay; guard writes that arrive before it
+	// exists (same late-widget hazard as the Q-001 warmup guards).
+	if (CharacterOverlay == nullptr)
+	{
+		return;
+	}
+
+	const float ShieldPercent = Max > 0.0f ? Current / Max : 0.0f;
 	CharacterOverlay->ShieldBar->SetPercent(ShieldPercent);
 	
 	const int32 CeilShield = FMath::CeilToInt(Current);
@@ -183,7 +190,12 @@ void APartyHUD::SetShield(const float Current, const float Max)
 
 void APartyHUD::SetHealth(const float Current, const float Max)
 {
-	const float HealthPercent = Current / Max;
+	if (CharacterOverlay == nullptr)
+	{
+		return;
+	}
+
+	const float HealthPercent = Max > 0.0f ? Current / Max : 0.0f;
 	CharacterOverlay->HealthBar->SetPercent(HealthPercent);
 	
 	const int32 CeilHealth = FMath::CeilToInt(Current);
@@ -192,6 +204,11 @@ void APartyHUD::SetHealth(const float Current, const float Max)
 
 void APartyHUD::SetMatchTime(float NewTimerValue)
 {
+	if (CharacterOverlay == nullptr)
+	{
+		return;
+	}
+
 	if (NewTimerValue < 0.0f)
 	{
 		CharacterOverlay->TimerCountdown->SetText(FText());
@@ -231,6 +248,11 @@ void APartyHUD::HandleCooldown()
 
 void APartyHUD::DisplayConnectionWarning(const bool bDisplayConnectionWarning)
 {
+	if (CharacterOverlay == nullptr)
+	{
+		return;
+	}
+
 	bDisplayConnectionWarning ?
 		CharacterOverlay->PlayConnectionWarningAnimation() :
 		CharacterOverlay->StopConnectionWarningAnimation();
@@ -242,8 +264,25 @@ void APartyHUD::ShowTeamScoresUpdated(const bool NewShowTeamScores)
 
 	if (bShowTeamScores)
 	{
-		SetRedTeamScore(0);
-		SetBlueTeamScore(0);
+		// Initialize from the replicated GameState scores, not hardcoded zeros: a
+		// mid-game joiner must see the current score, and the initial score
+		// rep-notifies may have been lost before the HUD was ready.
+		int32 RedScore = 0;
+		int32 BlueScore = 0;
+		if (const APartyGameState* PGS = Cast<APartyGameState>(UGameplayStatics::GetGameState(this)))
+		{
+			RedScore = static_cast<int32>(PGS->RedTeamScore);
+			BlueScore = static_cast<int32>(PGS->BlueTeamScore);
+		}
+		SetRedTeamScore(RedScore);
+		SetBlueTeamScore(BlueScore);
+
+		// Restore visibility in case the team box was collapsed earlier (e.g. the
+		// flag replicated after the match state and HideTeamUIElements ran first).
+		if (CharacterOverlay && CharacterOverlay->TeamHorizontalBox)
+		{
+			CharacterOverlay->TeamHorizontalBox->SetVisibility(ESlateVisibility::Visible);
+		}
 	}
 	else
 	{
@@ -253,31 +292,61 @@ void APartyHUD::ShowTeamScoresUpdated(const bool NewShowTeamScores)
 
 void APartyHUD::SetScore(const int32 NewScore)
 {
+	if (CharacterOverlay == nullptr)
+	{
+		return;
+	}
+
 	CharacterOverlay->Score->SetText(FText::AsNumber(NewScore));
 }
 
 void APartyHUD::SetDefeats(const int32 NewDefeats)
 {
+	if (CharacterOverlay == nullptr)
+	{
+		return;
+	}
+
 	CharacterOverlay->Defeat->SetText(FText::AsNumber(NewDefeats));
 }
 
 void APartyHUD::SetWeaponAmmo(const int32 NewWeaponAmmo)
 {
+	if (CharacterOverlay == nullptr)
+	{
+		return;
+	}
+
 	CharacterOverlay->WeaponAmmo->SetText(FText::AsNumber(NewWeaponAmmo));
 }
 
 void APartyHUD::SetCarriedAmmo(const int32 NewCarriedAmmo)
 {
+	if (CharacterOverlay == nullptr)
+	{
+		return;
+	}
+
 	CharacterOverlay->TotalAmmo->SetText(FText::AsNumber(NewCarriedAmmo));
 }
 
 void APartyHUD::SetRedTeamScore(const int32 NewRedTeamScore)
 {
+	if (CharacterOverlay == nullptr)
+	{
+		return;
+	}
+
 	CharacterOverlay->RedTeamScore->SetText(FText::AsNumber(NewRedTeamScore));
 }
 
 void APartyHUD::SetBlueTeamScore(const int32 NewBlueTeamScore)
 {
+	if (CharacterOverlay == nullptr)
+	{
+		return;
+	}
+
 	CharacterOverlay->BlueTeamScore->SetText(FText::AsNumber(NewBlueTeamScore));
 }
 
