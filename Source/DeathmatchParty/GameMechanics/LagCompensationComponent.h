@@ -35,21 +35,6 @@ struct FShotgunServerSideRewindResult
 	TMap<APartyCharacter*, uint32> BodyShots;
 };
 
-USTRUCT(BlueprintType)
-struct FFramePackage
-{
-	GENERATED_BODY()
-
-	UPROPERTY()
-	float Time = 0.f;
-
-	UPROPERTY()
-	TMap<FName, FBoxInformation> HitBoxInfo;
-
-	UPROPERTY()
-	APartyCharacter* PartyCharacter = nullptr;
-};
-
 UCLASS( ClassGroup=(Custom), meta=(BlueprintSpawnableComponent) )
 class DEATHMATCHPARTY_API ULagCompensationComponent : public UActorComponent
 {
@@ -72,19 +57,25 @@ public:
 
 protected:
 	
-	void SaveFramePackage();
+	void SaveFrameSnapshot();
 
-	void SaveFramePackage(FFramePackage& FramePackage);
+	void SaveFrameSnapshot(FFrameSnapshot& Snapshot);
 	
 	void MoveBoxes(
 		const APartyCharacter* HitCharacter,
-		const FFramePackage& Package);
+		const FFrameSnapshot& Snapshot);
 	
 	void EnableCharacterMeshCollision(
 		const APartyCharacter* HitCharacter,
 		ECollisionEnabled::Type CollisionEnabledType);
 	
-	FFramePackage GetFrameToCheck(
+	/**
+	 * Resolve the frame to check from the hit character's history. An invalid
+	 * lookup returns an empty snapshot (no hitboxes), which the ConfirmHit
+	 * paths reject. The caller already knows the character, so the snapshot
+	 * carries no actor identity (R-04).
+	 */
+	FFrameSnapshot GetFrameToCheck(
 		APartyCharacter* HitCharacter,
 		float HitTime);
 
@@ -105,14 +96,14 @@ protected:
 	);
 
 	/**
-	 * @param Package		Frame to check
+	 * @param Snapshot		Frame to check
 	 * @param HitCharacter	Character that has been hit
 	 * @param TraceStart	Where the bullet starts
 	 * @param HitLocation	Where the bullet hits something
 	 * @return				Conformation of the hit on that frame
 	 */
 	FServerSideRewindResult ConfirmHit(
-	const FFramePackage& Package,
+	const FFrameSnapshot& Snapshot,
 	const APartyCharacter* HitCharacter,
 	const FVector_NetQuantize& TraceStart,
 	const FVector_NetQuantize& HitLocation);
@@ -134,7 +125,7 @@ protected:
 	);
 
 	/**
-	 * @param Package 
+	 * @param Snapshot 
 	 * @param HitCharacter 
 	 * @param TraceStart 
 	 * @param InitVelocity 
@@ -142,7 +133,7 @@ protected:
 	 * @return 
 	 */
 	FServerSideRewindResult ProjectileConfirmHit(
-		const FFramePackage& Package,
+		const FFrameSnapshot& Snapshot,
 		const APartyCharacter* HitCharacter,
 		const FVector_NetQuantize& TraceStart,
 		const FVector_NetQuantize100& InitVelocity,
@@ -166,13 +157,15 @@ protected:
 	);
 
 	/**
-	 * @param FramePackages 
+	 * @param CharacterFrames	Per-character snapshots; each frame is paired with
+	 *							its character so multi-victim validation knows
+	 *							whose boxes to rewind (R-04).
 	 * @param TraceStart 
 	 * @param HitLocations 
 	 * @return 
 	 */
 	FShotgunServerSideRewindResult ShotgunConfirmHit(
-		const TArray<FFramePackage>& FramePackages,
+		const TArray<FCharacterFrameSnapshot>& CharacterFrames,
 		const FVector_NetQuantize& TraceStart,
 		const TArray<FVector_NetQuantize>& HitLocations
 	);
@@ -185,10 +178,6 @@ public:
 		float DeltaTime,
 		ELevelTick TickType,
 		FActorComponentTickFunction* ThisTickFunction) override;
-
-	void ShowFramePackage(
-		const FFramePackage& FramePackage,
-		const FColor Color) const;
 
 	UFUNCTION(Server, Reliable)
 	void ServerScoreRequest(

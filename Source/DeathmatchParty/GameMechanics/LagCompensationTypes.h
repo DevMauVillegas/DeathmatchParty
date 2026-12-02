@@ -9,7 +9,8 @@ class APartyCharacter;
  * Shared plain data types for the server-side rewind pipeline (Slice 1).
  * These live outside ULagCompensationComponent so frame storage, lookup, and
  * confirmation can be tested and reused without the actor component.
- * R-01 defines them; later tasks (R-03/R-04/R-05) wire them into the pipeline.
+ * R-01 defines them; R-03/R-04 wired the snapshot types into the pipeline.
+ * R-05 wires the typed confirmation results.
  */
 
 /** Location, rotation, and extent of one hitbox at a recorded instant. */

@@ -134,21 +134,14 @@ ULagCompensationComponent::ULagCompensationComponent() :
 	PrimaryComponentTick.bCanEverTick = true;
 }
 
-void ULagCompensationComponent::SaveFramePackage()
+void ULagCompensationComponent::SaveFrameSnapshot()
 {
-	FFramePackage ThisFrame;
-	SaveFramePackage(ThisFrame);
-
-	// The buffer stores pure snapshots (time + hitbox transforms, no actor
-	// identity). GetFrameToCheck re-attaches the hit character for the
-	// validation paths; R-04 removes FFramePackage from the pipeline entirely.
-	FFrameSnapshot Snapshot;
-	Snapshot.Time = ThisFrame.Time;
-	// Move the map: the list node copy is unavoidable (AddHead takes a const
-	// ref), so moving here keeps the baseline one-copy-per-tick cost. ThisFrame
-	// is local and only its Time is read afterwards.
-	Snapshot.HitBoxInfo = MoveTemp(ThisFrame.HitBoxInfo);
-	FrameHistory.AddFrame(Snapshot);
+	// Pure snapshot: time + hitbox transforms, no actor identity (R-04).
+	// The list node copy inside AddFrame is the only per-tick map copy,
+	// matching the pre-extraction baseline.
+	FFrameSnapshot ThisFrame;
+	SaveFrameSnapshot(ThisFrame);
+	FrameHistory.AddFrame(ThisFrame);
 
 	// Pruning against the just-recorded frame's time is exactly the previous
 	// head-to-tail span check (the new frame is the head).
@@ -163,18 +156,17 @@ void ULagCompensationComponent::TickComponent(
 
 	if (PartyCharacter != nullptr && PartyCharacter->HasAuthority())
 	{
-		SaveFramePackage();
+		SaveFrameSnapshot();
 	}
 }
 
-void ULagCompensationComponent::SaveFramePackage(FFramePackage& FramePackage)
+void ULagCompensationComponent::SaveFrameSnapshot(FFrameSnapshot& Snapshot)
 {
 	PartyCharacter = PartyCharacter == nullptr ? Cast<APartyCharacter>(GetOwner()) : PartyCharacter;
 
 	if (PartyCharacter)
 	{
-		FramePackage.Time = GetWorld()->GetTimeSeconds();
-		FramePackage.PartyCharacter = PartyCharacter;
+		Snapshot.Time = GetWorld()->GetTimeSeconds();
 		for (auto& BoxPair : PartyCharacter->HitCollisionBoxes)
 		{
 			FBoxInformation BoxInformation;
@@ -182,14 +174,14 @@ void ULagCompensationComponent::SaveFramePackage(FFramePackage& FramePackage)
 			BoxInformation.Rotation = BoxPair.Value->GetComponentRotation();
 			BoxInformation.BoxExtent = BoxPair.Value->GetScaledBoxExtent();
 			
-			FramePackage.HitBoxInfo.Add(BoxPair.Key, BoxInformation);
+			Snapshot.HitBoxInfo.Add(BoxPair.Key, BoxInformation);
 		}
 	}
 }
 
 void ULagCompensationComponent::MoveBoxes(
 	const APartyCharacter* HitCharacter,
-	const FFramePackage& Package)
+	const FFrameSnapshot& Snapshot)
 {
 	if (HitCharacter == nullptr)
 	{
@@ -199,7 +191,7 @@ void ULagCompensationComponent::MoveBoxes(
 	for (auto& HitBoxPair : HitCharacter->HitCollisionBoxes)
 	{
 		// Safe lookup: skip boxes absent from the snapshot instead of asserting.
-		const FBoxInformation* BoxInfo = Package.HitBoxInfo.Find(HitBoxPair.Key);
+		const FBoxInformation* BoxInfo = Snapshot.HitBoxInfo.Find(HitBoxPair.Key);
 		if (BoxInfo == nullptr || HitBoxPair.Value == nullptr)
 		{
 			continue;
@@ -220,31 +212,27 @@ void ULagCompensationComponent::EnableCharacterMeshCollision(
 	}
 }
 
-FFramePackage ULagCompensationComponent::GetFrameToCheck(
+FFrameSnapshot ULagCompensationComponent::GetFrameToCheck(
 	APartyCharacter* HitCharacter,
 	const float HitTime)
 {
 	if (HitCharacter == nullptr || !HitCharacter->GetLagCompensationComponent())
 	{
-		return FFramePackage();
+		return FFrameSnapshot();
 	}
 
 	// Storage, the section 9 out-of-range policy, exact-match lookup,
 	// bracketing, and interpolation live in FFrameHistoryBuffer (R-03).
-	// An invalid lookup yields an empty package, which the ConfirmHit paths
-	// reject — same contract as before the extraction.
+	// An invalid lookup yields an empty snapshot, which the ConfirmHit paths
+	// reject. The caller already knows the character; the snapshot carries no
+	// actor identity (R-04).
 	FFrameLookupResult Lookup;
 	if (!HitCharacter->GetLagCompensationComponent()->FrameHistory.FindBracketingFrames(HitTime, Lookup))
 	{
-		return FFramePackage();
+		return FFrameSnapshot();
 	}
 
-	FFramePackage FrameToCheck;
-	FrameToCheck.Time = Lookup.Frame.Time;
-	FrameToCheck.HitBoxInfo = MoveTemp(Lookup.Frame.HitBoxInfo);
-	FrameToCheck.PartyCharacter = HitCharacter;
-
-	return FrameToCheck;
+	return MoveTemp(Lookup.Frame);
 }
 
 FServerSideRewindResult ULagCompensationComponent::ProjectileServerSideRewind(
@@ -253,18 +241,18 @@ FServerSideRewindResult ULagCompensationComponent::ProjectileServerSideRewind(
 	const FVector_NetQuantize100& InitVelocity,
 	float HitTime)
 {
-	FFramePackage FrameToCheck = GetFrameToCheck(HitCharacter, HitTime);
+	const FFrameSnapshot FrameToCheck = GetFrameToCheck(HitCharacter, HitTime);
 	return ProjectileConfirmHit(FrameToCheck, HitCharacter, TraceStart, InitVelocity, HitTime);
 }
 
 FServerSideRewindResult ULagCompensationComponent::ConfirmHit(
-	const FFramePackage& Package,
+	const FFrameSnapshot& Snapshot,
 	const APartyCharacter* HitCharacter,
 	const FVector_NetQuantize& TraceStart,
 	const FVector_NetQuantize& HitLocation)
 {
 	// An empty snapshot means an invalid frame lookup (empty/single-frame/out-of-window).
-	if (HitCharacter == nullptr || Package.HitBoxInfo.Num() == 0)
+	if (HitCharacter == nullptr || Snapshot.HitBoxInfo.Num() == 0)
 	{
 		return FServerSideRewindResult();
 	}
@@ -274,7 +262,7 @@ FServerSideRewindResult ULagCompensationComponent::ConfirmHit(
 	// the character's boxes, hence the cast away from the nominal const parameter.
 	FScopedRewindRestore RestoreGuard(const_cast<APartyCharacter*>(HitCharacter));
 
-	MoveBoxes(HitCharacter, Package);
+	MoveBoxes(HitCharacter, Snapshot);
 	EnableCharacterMeshCollision(HitCharacter, ECollisionEnabled::NoCollision);
 
 	UBoxComponent* HeadBox = HitCharacter->HitCollisionBoxes.FindRef(FName("head"));
@@ -327,14 +315,14 @@ FServerSideRewindResult ULagCompensationComponent::ConfirmHit(
 }
 
 FServerSideRewindResult ULagCompensationComponent::ProjectileConfirmHit(
-	const FFramePackage& Package,
+	const FFrameSnapshot& Snapshot,
 	const APartyCharacter* HitCharacter,
 	const FVector_NetQuantize& TraceStart,
 	const FVector_NetQuantize100& InitVelocity,
 	float HitTime)
 {
 	// An empty snapshot means an invalid frame lookup (empty/single-frame/out-of-window).
-	if (HitCharacter == nullptr || Package.HitBoxInfo.Num() == 0)
+	if (HitCharacter == nullptr || Snapshot.HitBoxInfo.Num() == 0)
 	{
 		return FServerSideRewindResult();
 	}
@@ -343,7 +331,7 @@ FServerSideRewindResult ULagCompensationComponent::ProjectileConfirmHit(
 	// exit, including the miss path and any early return.
 	FScopedRewindRestore RestoreGuard(const_cast<APartyCharacter*>(HitCharacter));
 
-	MoveBoxes(HitCharacter, Package);
+	MoveBoxes(HitCharacter, Snapshot);
 	EnableCharacterMeshCollision(HitCharacter, ECollisionEnabled::NoCollision);
 
 	UBoxComponent* HeadBox = HitCharacter->HitCollisionBoxes.FindRef(FName("head"));
@@ -423,18 +411,24 @@ FShotgunServerSideRewindResult ULagCompensationComponent::ShotgunServerSideRewin
 	const TArray<FVector_NetQuantize>& HitLocations,
 	float HitTime)
 {
-	TArray<FFramePackage> FramesToCheck;
+	// Pair each snapshot with its character (R-04): the snapshot itself carries
+	// no actor identity, but multi-victim validation must know whose boxes to
+	// rewind. Invalid lookups keep an empty frame and are skipped downstream.
+	TArray<FCharacterFrameSnapshot> FramesToCheck;
 
 	for (APartyCharacter* HitCharacter : HitCharacters)
 	{
-		FramesToCheck.Add(GetFrameToCheck(HitCharacter, HitTime));
+		FCharacterFrameSnapshot CharacterFrame;
+		CharacterFrame.Character = HitCharacter;
+		CharacterFrame.Frame = GetFrameToCheck(HitCharacter, HitTime);
+		FramesToCheck.Add(MoveTemp(CharacterFrame));
 	}
 
 	return ShotgunConfirmHit(FramesToCheck, TraceStart, HitLocations);
 }
 
 FShotgunServerSideRewindResult ULagCompensationComponent::ShotgunConfirmHit(
-	const TArray<FFramePackage>& FramePackages,
+	const TArray<FCharacterFrameSnapshot>& CharacterFrames,
 	const FVector_NetQuantize& TraceStart,
 	const TArray<FVector_NetQuantize>& HitLocations)
 {
@@ -446,29 +440,32 @@ FShotgunServerSideRewindResult ULagCompensationComponent::ShotgunConfirmHit(
 	}
 
 	// Cache every character we rewind so the RAII guard restores all of them on
-	// scope exit (hit, miss, or early return). Invalid frames carry a null character.
+	// scope exit (hit, miss, or early return). Invalid entries carry a null/stale
+	// character or an empty frame and are skipped.
 	TArray<APartyCharacter*> RewoundCharacters;
-	for (const FFramePackage& Frame : FramePackages)
+	for (const FCharacterFrameSnapshot& CharacterFrame : CharacterFrames)
 	{
-		if (Frame.PartyCharacter != nullptr && Frame.HitBoxInfo.Num() > 0)
+		APartyCharacter* Character = CharacterFrame.Character.Get();
+		if (Character != nullptr && CharacterFrame.Frame.HitBoxInfo.Num() > 0)
 		{
-			RewoundCharacters.AddUnique(Frame.PartyCharacter);
+			RewoundCharacters.AddUnique(Character);
 		}
 	}
 	FScopedRewindRestore RestoreGuard(RewoundCharacters);
 
 	// Move boxes to historical transforms and enable head boxes for the head pass.
-	for (const FFramePackage& Frame : FramePackages)
+	for (const FCharacterFrameSnapshot& CharacterFrame : CharacterFrames)
 	{
-		if (Frame.PartyCharacter == nullptr || Frame.HitBoxInfo.Num() == 0)
+		APartyCharacter* Character = CharacterFrame.Character.Get();
+		if (Character == nullptr || CharacterFrame.Frame.HitBoxInfo.Num() == 0)
 		{
 			continue;
 		}
 
-		MoveBoxes(Frame.PartyCharacter, Frame);
-		EnableCharacterMeshCollision(Frame.PartyCharacter, ECollisionEnabled::NoCollision);
+		MoveBoxes(Character, CharacterFrame.Frame);
+		EnableCharacterMeshCollision(Character, ECollisionEnabled::NoCollision);
 
-		UBoxComponent* HeadBox = Frame.PartyCharacter->HitCollisionBoxes.FindRef(FName("head"));
+		UBoxComponent* HeadBox = Character->HitCollisionBoxes.FindRef(FName("head"));
 		if (HeadBox != nullptr)
 		{
 			HeadBox->SetCollisionEnabled(ECollisionEnabled::QueryAndPhysics);
@@ -503,14 +500,15 @@ FShotgunServerSideRewindResult ULagCompensationComponent::ShotgunConfirmHit(
 	}
 
 	// Enable body boxes (disable head) for the body pass.
-	for (const FFramePackage& Frame : FramePackages)
+	for (const FCharacterFrameSnapshot& CharacterFrame : CharacterFrames)
 	{
-		if (Frame.PartyCharacter == nullptr || Frame.HitBoxInfo.Num() == 0)
+		APartyCharacter* Character = CharacterFrame.Character.Get();
+		if (Character == nullptr || CharacterFrame.Frame.HitBoxInfo.Num() == 0)
 		{
 			continue;
 		}
 		
-		for (auto& HitBoxPair : Frame.PartyCharacter->HitCollisionBoxes)
+		for (auto& HitBoxPair : Character->HitCollisionBoxes)
 		{
 			if (HitBoxPair.Value != nullptr)
 			{
@@ -519,7 +517,7 @@ FShotgunServerSideRewindResult ULagCompensationComponent::ShotgunConfirmHit(
 			}
 		}
 
-		UBoxComponent* HeadBox = Frame.PartyCharacter->HitCollisionBoxes.FindRef(FName("head"));
+		UBoxComponent* HeadBox = Character->HitCollisionBoxes.FindRef(FName("head"));
 		if (HeadBox != nullptr)
 		{
 			HeadBox->SetCollisionEnabled(ECollisionEnabled::NoCollision);
@@ -561,7 +559,7 @@ FServerSideRewindResult ULagCompensationComponent::ServerSideRewind(
 	const FVector_NetQuantize& HitLocation,
 	const float HitTime)
 {
-	const FFramePackage FrameToCheck = GetFrameToCheck(HitCharacter, HitTime);
+	const FFrameSnapshot FrameToCheck = GetFrameToCheck(HitCharacter, HitTime);
 	return ConfirmHit(FrameToCheck, HitCharacter, TraceStart, HitLocation);
 }
 
